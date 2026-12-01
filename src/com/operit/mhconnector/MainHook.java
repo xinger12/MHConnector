@@ -1,0 +1,368 @@
+package com.operit.mhconnector;
+
+import android.app.Application;
+import android.content.Context;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.util.Log;
+
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
+
+import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+/**
+ * 小米运动健康（国区）Health Connect 桥接模块。
+ *
+ * ============ 功能一：补 UI 入口 ============
+ * AuthConfigListAdapter.convertAuthConfigListToUiModelList(List)
+ * 国区非 Play 渠道不调用 addHealthConnectToUiModelIfNeeded()，页面缺 HC 条目。
+ * 方案：返回后复用私有方法 addTitleIfNeed(3,list) + addHealthConnectToUiModelIfNeeded(3,list)。
+ *
+ * ============ 功能二：放行 HC 同步 ============
+ * HealthConnectComponent.checkAndStartSync（@ComponentTask(processName=":device")）
+ * 内部的协程硬编码：
+ *   if (!isInland && isHcInstalled) { updateTriggersIfNeeded(); syncDailyRecords(); ... }
+ *   else { log("main land do not use health connect!!") }
+ * 国区 isInland=true 永远走 else，连触发器都不装。
+ * 方案：hook RegionExtKt.isInland，仅当调用栈来自 healthconnect 包时返回 false。
+ *      全包 38 个调用点，其余 37 处保持国区语义 → 手环连接不受影响。
+ *
+ * ============ 功能三：自动周期同步 ============
+ * App 原生靠 HealthConnectDataSyncedReceiver 收广播触发，但发送方用的是
+ * LocalBroadcastManager（Ljzf），进程内广播，所以必须前台打开 App 才行。
+ * 方案：在 :device 进程起独立 HandlerThread 定时器，直接调
+ *      HealthConnectSyncUtils.syncDailyRecords(list) + syncReport()。
+ *      BaseSyncBiz 时间窗口 7 天（0x93a80），每轮自动补齐近期未同步记录。
+ *
+ * ============ 配置（由模块 UI 写入）============
+ * UI 与 hook 不同进程不同 uid，通过 XSharedPreferences 跨进程读取：
+ *   开关 / 间隔 / 数据类型 / 运动记录，改动后无需重启，下一轮自动生效。
+ */
+public class MainHook implements IXposedHookLoadPackage {
+
+    private static final String TAG = "MHConnector";
+    private static final String TARGET_PKG = "com.mi.health";
+    private static final String DEVICE_PROC = ":device";
+
+    // ---- 功能一 ----
+    private static final String ADAPTER_CLS =
+            "com.xiaomi.fitness.mine.personal.data.management.recycler.AuthConfigListAdapter";
+    private static final long APP_ID_HEALTH_CONNECT = -0x6bL; // -107
+    private static final int AUTH_TYPE_OTHER = 3;
+
+    // ---- 功能二 ----
+    private static final String REGION_EXT_CLS = "com.xiaomi.fitness.login.export.RegionExtKt";
+    private static final String REGION_MANAGER_CLS = "com.xiaomi.fitness.login.export.RegionManager";
+    private static final String HC_PATH_PREFIX = "com.xiaomi.fitness.repo.healthconnect";
+    private static final String HC_EXTRA_PREFIX = "com.xiaomi.fit.fitness.remote.FitnessDataRemoteImpl";
+
+    // ---- 功能三 ----
+    private static final String SYNC_UTILS_CLS =
+            "com.xiaomi.fitness.repo.healthconnect.utils.HealthConnectSyncUtils";
+    private static final long SYNC_FIRST_DELAY_MS = 45 * 1000L;
+    /** 两次轮询之间的最小间隔，避免配置成 1 分钟时过于频繁 */
+    private static final long MIN_TICK_MS = 20 * 1000L;
+
+    private static volatile boolean sTimerStarted = false;
+    private static HandlerThread sTimerThread;
+    private static Object sSyncUtilsInstance;
+
+    @Override
+    public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) {
+        if (!TARGET_PKG.equals(lpparam.packageName)) {
+            return;
+        }
+        XposedBridge.log(TAG + " loaded in " + lpparam.packageName + " proc=" + lpparam.processName);
+
+        hookUiEntry(lpparam);
+        hookHealthConnectGate(lpparam);
+        hookAutoSync(lpparam);
+    }
+
+    // ==================== 功能一：补 HC 入口 ====================
+    private void hookUiEntry(final XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            final Class<?> adapterCls = XposedHelpers.findClass(ADAPTER_CLS, lpparam.classLoader);
+            XposedHelpers.findAndHookMethod(adapterCls, "convertAuthConfigListToUiModelList",
+                    List.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            Object result = param.getResult();
+                            if (!(result instanceof List)) {
+                                return;
+                            }
+                            @SuppressWarnings("unchecked")
+                            List<Object> list = (List<Object>) result;
+                            for (Object item : list) {
+                                if (item == null) {
+                                    continue;
+                                }
+                                try {
+                                    Object appId = XposedHelpers.callMethod(item, "getAppId");
+                                    if (appId instanceof Long
+                                            && ((Long) appId).longValue() == APP_ID_HEALTH_CONNECT) {
+                                        XposedBridge.log(TAG + " health connect already present, skip");
+                                        return;
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            try {
+                                Object adapter = param.thisObject;
+                                Method addTitle = adapterCls.getDeclaredMethod(
+                                        "addTitleIfNeed", int.class, List.class);
+                                addTitle.setAccessible(true);
+                                addTitle.invoke(adapter, AUTH_TYPE_OTHER, list);
+                                Method addHc = adapterCls.getDeclaredMethod(
+                                        "addHealthConnectToUiModelIfNeeded", int.class, List.class);
+                                addHc.setAccessible(true);
+                                addHc.invoke(adapter, AUTH_TYPE_OTHER, list);
+                                XposedBridge.log(TAG + " injected health connect, size=" + list.size());
+                            } catch (Throwable t) {
+                                XposedBridge.log(TAG + " inject failed: "
+                                        + Log.getStackTraceString(t));
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + " ui entry hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " ui entry hook setup failed: " + Log.getStackTraceString(t));
+        }
+    }
+
+    // ==================== 功能二：放行 HC 同步 ====================
+    private void hookHealthConnectGate(final XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            Class<?> regionExt = XposedHelpers.findClass(REGION_EXT_CLS, lpparam.classLoader);
+            XposedHelpers.findClass(REGION_MANAGER_CLS, lpparam.classLoader);
+
+            XposedBridge.hookAllMethods(regionExt, "isInland", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Object r = param.getResult();
+                    if (!(r instanceof Boolean) || !((Boolean) r)) {
+                        return;
+                    }
+                    if (!isHealthConnectCallPath()) {
+                        return;
+                    }
+                    param.setResult(Boolean.FALSE);
+                    XposedBridge.log(TAG + " isInland -> false (health connect path)");
+                }
+            });
+            XposedBridge.log(TAG + " health connect gate hook installed on " + regionExt.getName());
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " health connect gate hook failed: " + Log.getStackTraceString(t));
+        }
+
+        try {
+            Class<?> accessMgr = XposedHelpers.findClass(
+                    "com.xiaomi.fitness.access.export.AccessManager", lpparam.classLoader);
+            XposedBridge.hookAllMethods(accessMgr, "isHealthConnectInstalled", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Object r = param.getResult();
+                    if (r instanceof Boolean && ((Boolean) r)) {
+                        return;
+                    }
+                    param.setResult(Boolean.TRUE);
+                    XposedBridge.log(TAG + " isHealthConnectInstalled forced true");
+                }
+            });
+        } catch (Throwable t) {
+            // 接口抽象方法无法 hook，属正常情况
+        }
+    }
+
+    // ==================== 功能三：自动周期同步 ====================
+    private void hookAutoSync(final XC_LoadPackage.LoadPackageParam lpparam) {
+        if (lpparam.processName == null || !lpparam.processName.contains(DEVICE_PROC)) {
+            return;
+        }
+        try {
+
+            XposedHelpers.findAndHookMethod(Application.class, "attach", Context.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            final Context appCtx = (Context) param.args[0];
+                            if (sTimerStarted) {
+                                return;
+                            }
+                            synchronized (MainHook.class) {
+                                if (sTimerStarted) {
+                                    return;
+                                }
+                                sTimerStarted = true;
+                            }
+                            // 首次读取配置
+                            refreshConfig(appCtx);
+                            XposedBridge.log(TAG + " autoSync: app attached, starting timer");
+                            startSyncTimer(appCtx, lpparam.classLoader);
+                        }
+                    });
+            XposedBridge.log(TAG + " autoSync hook installed in " + lpparam.processName);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " autoSync hook failed: " + Log.getStackTraceString(t));
+        }
+    }
+
+    /** 缓存的配置快照，每轮同步前刷新一次 */
+    private static android.os.Bundle sConfig;
+
+    /**
+     * 从模块的 ContentProvider 拉取配置。
+     *
+     * 为什么不用 XSharedPreferences：MODE_WORLD_READABLE 在 Android 7.0+ 已被禁用，
+     * UI 端写不了 world-readable 文件，hook 端也就读不到。改用 Provider 的 call()，
+     * 这是跨 uid 传递配置的官方路径。
+     */
+    private static void refreshConfig(Context ctx) {
+        try {
+            Context moduleCtx = ctx.createPackageContext(Prefs.MODULE_PKG,
+                    Context.CONTEXT_IGNORE_SECURITY);
+            sConfig = moduleCtx.getContentResolver().call(
+                    ConfigProvider.URI, ConfigProvider.METHOD_GET_CONFIG, null, null);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " refreshConfig failed: " + t);
+        }
+    }
+
+    private static boolean getBool(String key, boolean def) {
+        try {
+            if (sConfig != null && sConfig.containsKey(key)) {
+                return sConfig.getBoolean(key, def);
+            }
+        } catch (Throwable ignored) {
+        }
+        return def;
+    }
+
+    private static int getInt(String key, int def) {
+        try {
+            if (sConfig != null && sConfig.containsKey(key)) {
+                return sConfig.getInt(key, def);
+            }
+        } catch (Throwable ignored) {
+        }
+        return def;
+    }
+
+    /** 把本次同步时间回写给 UI */
+    private static void reportLastSync(Context ctx, long ts) {
+        try {
+            Context moduleCtx = ctx.createPackageContext(Prefs.MODULE_PKG,
+                    Context.CONTEXT_IGNORE_SECURITY);
+            moduleCtx.getContentResolver().call(ConfigProvider.URI,
+                    ConfigProvider.METHOD_SET_LAST_SYNC, String.valueOf(ts), null);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void startSyncTimer(final Context ctx, final ClassLoader cl) {
+        try {
+            sTimerThread = new HandlerThread("MHConnector-AutoSync");
+            sTimerThread.start();
+            final Handler h = new Handler(sTimerThread.getLooper());
+            final Runnable[] task = new Runnable[1];
+
+            task[0] = new Runnable() {
+                @Override
+                public void run() {
+                    long next = MIN_TICK_MS;
+                    try {
+                        // 每轮都重新拉一次配置，UI 改完无需重启进程
+                        refreshConfig(ctx);
+
+                        int intervalMin = getInt(Prefs.KEY_INTERVAL, Prefs.DEF_INTERVAL);
+                        if (intervalMin < 1) {
+                            intervalMin = 1;
+                        }
+                        next = intervalMin * 60 * 1000L;
+                        if (next < MIN_TICK_MS) {
+                            next = MIN_TICK_MS;
+                        }
+
+                        if (getBool(Prefs.KEY_ENABLED, Prefs.DEF_ENABLED)) {
+                            doAutoSync(ctx, cl, intervalMin);
+                        } else {
+                            XposedBridge.log(TAG + " autoSync skipped (disabled)");
+                        }
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + " autoSync run error: " + Log.getStackTraceString(t));
+                    } finally {
+                        h.postDelayed(task[0], next);
+                    }
+                }
+            };
+            h.postDelayed(task[0], SYNC_FIRST_DELAY_MS);
+            XposedBridge.log(TAG + " autoSync timer scheduled, first="
+                    + (SYNC_FIRST_DELAY_MS / 1000) + "s");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " autoSync timer start failed: " + Log.getStackTraceString(t));
+        }
+    }
+
+    /** 触发一次同步，按 UI 配置过滤数据类型 */
+    private static void doAutoSync(Context ctx, ClassLoader cl, int intervalMin) throws Throwable {
+        if (sSyncUtilsInstance == null) {
+            Class<?> cls = XposedHelpers.findClass(SYNC_UTILS_CLS, cl);
+            sSyncUtilsInstance = XposedHelpers.getStaticObjectField(cls, "INSTANCE");
+        }
+        Object inst = sSyncUtilsInstance;
+
+        List<String> types = new ArrayList<String>(5);
+        if (getBool(Prefs.KEY_TYPE_STEP, Prefs.DEF_TYPE_STEP)) {
+            types.add("step");
+        }
+        if (getBool(Prefs.KEY_TYPE_HR, Prefs.DEF_TYPE_HR)) {
+            types.add("hr");
+        }
+        if (getBool(Prefs.KEY_TYPE_SPO2, Prefs.DEF_TYPE_SPO2)) {
+            types.add("spo2");
+        }
+        if (getBool(Prefs.KEY_TYPE_CALORIE, Prefs.DEF_TYPE_CALORIE)) {
+            types.add("calorie");
+        }
+        if (getBool(Prefs.KEY_TYPE_SLEEP, Prefs.DEF_TYPE_SLEEP)) {
+            types.add("sleep");
+        }
+
+        if (!types.isEmpty()) {
+            // syncDailyRecords 内部切 Dispatchers.IO 起协程，不阻塞本线程
+            XposedHelpers.callMethod(inst, "syncDailyRecords", types);
+        }
+        if (getBool(Prefs.KEY_SYNC_REPORT, Prefs.DEF_SYNC_REPORT)) {
+            XposedHelpers.callMethod(inst, "syncReport");
+        }
+
+        long now = System.currentTimeMillis();
+        // 回写时间戳给 UI 展示
+        reportLastSync(ctx, now);
+
+        XposedBridge.log(TAG + " autoSync triggered: types=" + types
+                + " report=" + getBool(Prefs.KEY_SYNC_REPORT, Prefs.DEF_SYNC_REPORT)
+                + " interval=" + intervalMin + "min at " + now);
+    }
+
+    /** 判断当前 isInland 调用是否来自 HC 同步链路 */
+    private static boolean isHealthConnectCallPath() {
+        StackTraceElement[] st = Thread.currentThread().getStackTrace();
+        for (StackTraceElement e : st) {
+            String cn = e.getClassName();
+            if (cn == null) {
+                continue;
+            }
+            if (cn.startsWith(HC_PATH_PREFIX) || cn.startsWith(HC_EXTRA_PREFIX)) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

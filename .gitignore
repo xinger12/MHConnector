@@ -1,0 +1,33 @@
+# 构建产物
+build/
+out/
+*.apk
+*.idsig
+
+# 签名密钥（不要提交！）
+*.keystore
+*.jks
+*.p12
+
+# 逆向分析临时目录
+smali_a/
+smali_all/
+mini/
+all/
+*.dex
+
+# 体积较大的构建工具（见 README 说明，自行下载）
+libs/r8.jar
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 备份
+*.bak
+*.bak_*
