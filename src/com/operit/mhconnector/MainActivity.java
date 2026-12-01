@@ -58,6 +58,8 @@ public class MainActivity extends Activity {
     private TextView mTvStatus;
     /** 首次构建布局期间为 true，避免监听器在控件未齐时被触发 */
     private boolean mBuilding = true;
+    /** 界面是否在前台，控制状态刷新轮询 */
+    private boolean mRefreshing = false;
 
     // ---- 更新检查 ----
     private TextView mTvUpdateStatus;
@@ -188,6 +190,21 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp2.topMargin = dp(8);
         card.addView(hint, lp2);
+
+        // 手动兜底：拉起小米运动健康 :device 进程
+        TextView btnRestart = makeButton("重启同步进程", Color.parseColor("#FFF3EC"),
+                Color.parseColor("#D97706"));
+        btnRestart.setTextSize(13);
+        btnRestart.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                restartTargetProcess();
+            }
+        });
+        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        brLp.topMargin = dp(10);
+        card.addView(btnRestart, brLp);
 
         return card;
     }
@@ -593,6 +610,15 @@ public class MainActivity extends Activity {
         if (last > 0) {
             SimpleDateFormat f = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault());
             sb.append("\n上次同步：").append(f.format(new Date(last)));
+
+            // 判断是否需要提醒：间隔的 2 倍 + 1 分钟仍未更新，说明可能停了
+            long ageMin = (System.currentTimeMillis() - last) / 60000L;
+            long threshold = min * 2L + 1L;
+            if (on && ageMin > threshold) {
+                sb.append("\n⚠ 已 ").append(ageMin).append(" 分钟未同步");
+                sb.append("\n小米运动健康的 :device 进程可能已被系统回收");
+                sb.append("\n点下方「重启进程」可恢复");
+            }
         } else {
             sb.append("\n上次同步：暂无记录（打开小米运动健康后生效）");
         }
@@ -600,12 +626,40 @@ public class MainActivity extends Activity {
 
         // 定时刷新上次同步时间
         mHandler.removeCallbacksAndMessages(null);
-        mHandler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                refreshStatus();
+        if (mRefreshing) {
+            mHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    refreshStatus();
+                }
+            }, 3000);
+        }
+    }
+
+    /**
+     * 主动拉起小米运动健康的 :device 进程。
+     *
+     * 背景：定时器跑在 com.mi.health:device 进程里，进程被系统回收后定时器就没了。
+     * 正常情况下手环蓝牙服务会自动把它拉起来，但某些机型/省电策略下不会。
+     * 这里提供一个手动兜底：发一个隐式广播或直接 startService 触发 App 初始化。
+     *
+     * 注意：不能直接 am start-service，需要走 App 自己声明的入口。
+     * 退而求其次的做法是打开一次主界面 —— 用户点一下，等同于"打开 App 一次"。
+     */
+    private void restartTargetProcess() {
+        try {
+            Intent i = getPackageManager().getLaunchIntentForPackage("com.mi.health");
+            if (i == null) {
+                toast("找不到小米运动健康");
+                return;
             }
-        }, 3000);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            startActivity(i);
+            toast("已拉起小米运动健康，:device 进程将随之启动");
+        } catch (Throwable t) {
+            toast("拉起失败：" + t);
+        }
     }
 
     /** hook 端会把同步时间回写到 Provider，读不到就用本地缓存值 */
@@ -629,6 +683,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        mRefreshing = true;
         if (mTvStatus != null) {
             refreshStatus();
         }
@@ -637,6 +692,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        // 进程被系统冻结/切后台时停止轮询，避免无意义的 Handler 唤醒
+        mRefreshing = false;
         mHandler.removeCallbacksAndMessages(null);
     }
 
