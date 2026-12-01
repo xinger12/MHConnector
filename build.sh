@@ -62,9 +62,9 @@ fi
   --key-pass pass:android \
   --ks-key-alias androiddebugkey \
   --min-sdk-version 21 \
-  --out "$OUT/MHConnector-1.2.1.apk" \
+  --out "$OUT/MHConnector-1.2.2.apk" \
   "$BUILD/apk/aligned.apk" || exit 1
 
-"$BT/apksigner" verify --print-certs "$OUT/MHConnector-1.2.1.apk" | head -3
-echo "=== OK -> $OUT/MHConnector-1.2.1.apk ==="
+"$BT/apksigner" verify --print-certs "$OUT/MHConnector-1.2.2.apk" | head -3
+echo "=== OK -> $OUT/MHConnector-1.2.2.apk ==="
 ls -la "$OUT/"

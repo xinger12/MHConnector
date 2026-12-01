@@ -56,6 +56,10 @@ public class MainActivity extends Activity {
     private Switch mSwitchReport;
     private Switch mSwitchStep, mSwitchHr, mSwitchSpo2, mSwitchCalorie, mSwitchSleep;
     private TextView mTvStatus;
+    /** 运行状态卡片右上角的手动刷新按钮 */
+    private TextView mBtnRefresh;
+    /** 手动刷新时短暂高亮，给用户反馈 */
+    private long mManualRefreshAnimUntil = 0L;
     /** 首次构建布局期间为 true，避免监听器在控件未齐时被触发 */
     private boolean mBuilding = true;
     /** 界面是否在前台，控制状态刷新轮询 */
@@ -149,7 +153,7 @@ public class MainActivity extends Activity {
     }
 
     /** 运行状态卡片 */
-    private View buildStatusCard() {
+private View buildStatusCard() {
         LinearLayout card = card();
         card.setOrientation(LinearLayout.VERTICAL);
 
@@ -170,9 +174,33 @@ public class MainActivity extends Activity {
         label.setText("运行状态");
         label.setTextSize(13);
         label.setTextColor(C_TEXT_SUB);
-        row.addView(label);
+        // weight=1 撑开，把刷新按钮推到最右边
+        row.addView(label, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        // 手动刷新按钮（圆形）
+        mBtnRefresh = new TextView(this);
+        mBtnRefresh.setText("↻");
+        mBtnRefresh.setTextSize(16);
+        mBtnRefresh.setTextColor(C_PRIMARY_DEEP);
+        mBtnRefresh.setGravity(Gravity.CENTER);
+        GradientDrawable refreshBg = new GradientDrawable();
+        refreshBg.setShape(GradientDrawable.OVAL);
+        refreshBg.setColor(Color.parseColor("#E3F0FF"));
+        mBtnRefresh.setBackground(refreshBg);
+        mBtnRefresh.setClickable(true);
+        LinearLayout.LayoutParams rfLp = new LinearLayout.LayoutParams(dp(32), dp(32));
+        row.addView(mBtnRefresh, rfLp);
+
+        mBtnRefresh.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                doManualRefresh();
+            }
+        });
 
         card.addView(row);
+
 
         mTvStatus = new TextView(this);
         mTvStatus.setTextSize(14);
@@ -596,6 +624,51 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 手动刷新：强制重读配置并更新界面。
+     *
+     * 为什么需要手动按钮：Android 的 cached app freezer 会把后台进程整个挂起，
+     * 从最近任务切回来时 onResume 不一定触发（视图还在，只是被冻结过），
+     * 界面上就会留着旧时间。点一下强制重读最稳妥。
+     */
+    private void doManualRefresh() {
+        mManualRefreshAnimUntil = System.currentTimeMillis() + 600L;
+        if (mBtnRefresh != null) {
+            mBtnRefresh.setText("↻");
+            mBtnRefresh.setTextColor(Color.WHITE);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setShape(GradientDrawable.OVAL);
+            bg.setColor(C_PRIMARY);
+            mBtnRefresh.setBackground(bg);
+        }
+        // 立即重读一次
+        refreshStatus();
+        if (mTvUpdateStatus != null) {
+            mTvUpdateStatus.setText("当前版本 " + Prefs.VERSION);
+        }
+        // 600ms 后恢复原样式
+        mHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                restoreRefreshButton();
+            }
+        }, 600L);
+    }
+
+    private void restoreRefreshButton() {
+        if (mBtnRefresh == null) {
+            return;
+        }
+        if (System.currentTimeMillis() < mManualRefreshAnimUntil) {
+            return;
+        }
+        mBtnRefresh.setTextColor(C_PRIMARY_DEEP);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(Color.parseColor("#E3F0FF"));
+        mBtnRefresh.setBackground(bg);
+    }
+
     private void refreshStatus() {
         if (mTvStatus == null) {
             return;
@@ -622,6 +695,11 @@ public class MainActivity extends Activity {
         } else {
             sb.append("\n上次同步：暂无记录（打开小米运动健康后生效）");
         }
+
+        // 显示本界面的读取时刻，方便判断界面数据是否新鲜
+        SimpleDateFormat ff = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
+        sb.append("\n界面数据取自 ").append(ff.format(new Date()));
+
         mTvStatus.setText(sb.toString());
 
         // 定时刷新上次同步时间
@@ -686,6 +764,24 @@ public class MainActivity extends Activity {
         mRefreshing = true;
         if (mTvStatus != null) {
             refreshStatus();
+        }
+    }
+
+    /**
+     * 窗口获得焦点时刷新。
+     *
+     * 这是应对 cached app freezer 的关键：进程被冻结后从最近任务切回来，
+     * 系统可能不会走完整的 onResume 流程（Activity 栈没变），
+     * 但窗口焦点变化一定会触发。在这里补一次刷新，界面就不会留旧值。
+     */
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            mRefreshing = true;
+            if (mTvStatus != null) {
+                refreshStatus();
+            }
         }
     }
 
