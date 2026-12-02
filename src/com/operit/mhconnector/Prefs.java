@@ -60,7 +60,7 @@ public final class Prefs {
     public static final String DEV_HOME = "www.xincloud.top";
 
     /** 当前模块版本，用于更新比较 */
-    public static final String VERSION = "1.3.3";
+    public static final String VERSION = "1.3.6";
 
     private Prefs() {
     }
