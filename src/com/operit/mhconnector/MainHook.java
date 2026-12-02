@@ -83,6 +83,8 @@ public class MainHook implements IXposedHookLoadPackage {
         hookUiEntry(lpparam);
         hookHealthConnectGate(lpparam);
         hookAutoSync(lpparam);
+        // 睡眠片段修复：必须在 :device 进程安装，因为同步在那跑
+        SleepStageFixer.install(lpparam, true);
     }
 
     // ==================== 功能一：补 HC 入口 ====================

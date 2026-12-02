@@ -27,6 +27,9 @@ public final class Prefs {
     public static final String KEY_TYPE_CALORIE = "type_calorie";
     public static final String KEY_TYPE_SLEEP = "type_sleep";
 
+    /** 修复非法睡眠片段（start>=end 导致 HC 校验失败） */
+    public static final String KEY_FIX_SLEEP = "fix_sleep_stage";
+
     /** hook 端运行状态（由 hook 写入，UI 只做展示，可能读不到） */
     public static final String KEY_LAST_SYNC = "last_sync_time";
 
@@ -44,6 +47,7 @@ public final class Prefs {
     public static final boolean DEF_TYPE_SPO2 = true;
     public static final boolean DEF_TYPE_CALORIE = true;
     public static final boolean DEF_TYPE_SLEEP = true;
+    public static final boolean DEF_FIX_SLEEP = true;
 
     /** 可选的同步间隔（分钟） */
     public static final int[] INTERVAL_OPTIONS = {1, 2, 5, 10, 15, 30, 60};
@@ -56,7 +60,7 @@ public final class Prefs {
     public static final String DEV_HOME = "www.xincloud.top";
 
     /** 当前模块版本，用于更新比较 */
-    public static final String VERSION = "1.2.2";
+    public static final String VERSION = "1.3.0";
 
     private Prefs() {
     }

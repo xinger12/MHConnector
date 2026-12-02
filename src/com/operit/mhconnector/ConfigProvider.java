@@ -74,6 +74,8 @@ public class ConfigProvider extends ContentProvider {
                 p.getBoolean(Prefs.KEY_TYPE_CALORIE, Prefs.DEF_TYPE_CALORIE));
         out.putBoolean(Prefs.KEY_TYPE_SLEEP,
                 p.getBoolean(Prefs.KEY_TYPE_SLEEP, Prefs.DEF_TYPE_SLEEP));
+        out.putBoolean(Prefs.KEY_FIX_SLEEP,
+                p.getBoolean(Prefs.KEY_FIX_SLEEP, Prefs.DEF_FIX_SLEEP));
         out.putLong(Prefs.KEY_LAST_SYNC,
                 p.getLong(Prefs.KEY_LAST_SYNC, 0L));
         return out;
