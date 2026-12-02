@@ -13,47 +13,52 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * 睡眠数据修复器 —— 过滤非法睡眠片段。
+ * 睡眠数据修复器 —— 只同步手环记录，并清洗脏片段。
  *
- * ============ 问题 ============
- * 小米运动健康自己写进 sleep_segment 的数据里，一条睡眠记录的 items 数组中
- * 混有「零长度片段」和「与相邻片段重叠」的脏数据。实测某条记录 30 个片段里
- * 有 6 个是零长度，且全部与上一段重叠：
+ * ============ 问题一：手机自算的睡眠记录不准，且不去重 ============
+ * App 里同一天常有两份睡眠记录，来源不同：
  *
- *   [ 5] state=5  14:06:10 ~ 15:21:27   (4517 秒)
- *   [ 6] state=6  14:06:10 ~ 14:06:10   (0 秒)  ← 起点与 [5] 相同，重叠
- *   [10] state=5  16:06:27 ~ 16:36:35   (1808 秒)
- *   [11] state=6  16:06:27 ~ 16:06:27   (0 秒)  ← 同样重叠
+ *   ① sid=808712762            手环上报  deep=151 light=209 rem=97 ver=4
+ *   ② sid=hlth.gen_177452...   手机自算  deep=0   light=0   全是 awake
  *
- * 这会导致两级校验失败：
+ * 手机那份完全不能用（没有任何睡眠阶段，全是清醒），但 App 不同步时去重，
+ * 两条都推进 HC，结果「一天两条睡眠」「总时长虚高到 16.5 小时」。
  *
- *   1) SleepSessionRecord$Stage.<init> 要求 startTime < endTime
- *      → IllegalArgumentException: startTime must be before endTime.
+ * ============ 如何识别来源 ============
+ * SleepSegmentReport.version：
+ *   手环 → 4      （实测 11/11 条）
+ *   手机 → null   （实测 56/56 条）
+ * 全量数据验证 100% 区分。
  *
- *   2) SleepSessionRecord.<init> 要求 stages 有序且不重叠
- *      → IllegalArgumentException: Failed requirement.
+ * ============ 问题二：手环记录里也有脏片段 ============
+ * items 里混有零长度片段且与相邻片段重叠：
+ *   [ 5] state=5  14:06:10 ~ 15:21:27  (4517 秒)
+ *   [ 6] state=6  14:06:10 ~ 14:06:10  (0 秒)  ← 与 [5] 重叠
  *
- * 任一条不满足，整条睡眠记录构建失败，异常抛到
- * HealthConnectSyncUtils.syncSleepSegmentIfNeeded，
- * 整个睡眠同步中断，记录永远卡在 status=0（未同步）。
- * 其他类型（步数/心率/血氧/卡路里）都正常。
+ * 触发 HC 两级校验：
+ *   1) Stage.<init>       要求 startTime < endTime
+ *   2) SleepSessionRecord 要求 stages 有序不重叠
+ * 任一失败 → 整条记录构建抛异常 → 异常冒到 syncSleepSegmentIfNeeded
+ * → 整个睡眠同步中断。
  *
- * ============ 方案 ============
- * Hook SleepSegmentReport.getSleepItems()，在返回前把脏片段过滤掉：
+ * ============ 方案：在列表层面过滤，而不是逐个 report 拦截 ============
+ * 关键教训（踩过的坑）：
+ *   早先试过 hook getSleepItems() 返回 null 来"丢弃"手机记录。
+ *   结果手机记录走了 buildSleepSessionRecord 的 :cond_0 分支，
+ *   用 bedtime~wakeup 造 Stage，仍有概率触发校验异常，
+ *   异常冒到协程层，把同批次的手环记录也一起带崩——
+ *   日志里 unSync size:2 但 insert record 一条都没有。
  *
- *   - 丢弃 start >= end 的零长度/负长度片段
- *   - 丢弃与前一段重叠的片段（start < 上一段 end）
- *
- * 之所以选 getSleepItems 而不是逐个修 Stage：
- *   - 零长度片段本身不携带任何睡眠信息，直接丢弃语义最正确
- *   - 若把 end 改成 start+1，会与相邻大片段重叠，仍过不了第二道校验
- *   - 在数据源头过滤，上层 SleepSyncBiz 一行不用改
- *
- * 过滤后剩余片段首尾相接、严格递增，两道校验都能通过。
+ * 所以改成 hook SleepSyncBiz.buildSleepSessionRecords(List, String)：
+ *   在进入遍历构建之前，直接把手机记录从 List 里移除，
+ *   顺带清洗手环记录的脏片段。
+ *   这样手机记录根本不会进入 buildSleepSessionRecord，
+ *   不可能抛异常，也就不会连累手环记录。
  *
  * ============ 为什么用反射 ============
- * 片段元素类型 SleepStateItem 位于其他 dex，且其 getStartTime/getEndTime
- * 返回 long。这里用反射调用，不引入编译期依赖，兼容不同版本。
+ * SleepStateItem 在别的 dex，getStartTime/getEndTime 返回 long；
+ * SleepSegmentReport 的 getVersion/getSleepItems/getBedTime 也是运行时类。
+ * 全程反射，避免编译期依赖。
  */
 public final class SleepStageFixer {
 
@@ -61,9 +66,13 @@ public final class SleepStageFixer {
 
     private static final String REPORT_CLS =
             "com.xiaomi.fit.fitness.export.data.item.SleepSegmentReport";
+    private static final String BIZ_CLS =
+            "com.xiaomi.fitness.repo.healthconnect.biz.daily.SleepSyncBiz";
 
     private static volatile boolean sInstalled = false;
-    private static volatile int sDroppedTotal = 0;
+    private static volatile int sDroppedItems = 0;
+    private static volatile int sDroppedReports = 0;
+    private static volatile int sKeptReports = 0;
 
     private SleepStageFixer() {
     }
@@ -79,33 +88,33 @@ public final class SleepStageFixer {
         }
         try {
             final Class<?> reportCls = XposedHelpers.findClass(REPORT_CLS, lpparam.classLoader);
+            final Class<?> bizCls = XposedHelpers.findClass(BIZ_CLS, lpparam.classLoader);
 
-            XposedBridge.hookAllMethods(reportCls, "getSleepItems", new XC_MethodHook() {
+            // 核心 hook：在构建前过滤列表
+            XposedBridge.hookAllMethods(bizCls, "buildSleepSessionRecords", new XC_MethodHook() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    Object result = param.getResult();
-                    if (!(result instanceof List)) {
-                        return;
-                    }
+                protected void beforeHookedMethod(MethodHookParam param) {
                     try {
-                        List<?> src = (List<?>) result;
-                        if (src.isEmpty()) {
+                        if (param.args.length < 1 || !(param.args[0] instanceof List)) {
                             return;
                         }
-                        List<Object> cleaned = sanitize(src);
-                        if (cleaned == null) {
-                            return; // 没有脏数据，保持原样
+                        List<?> src = (List<?>) param.args[0];
+                        if (src == null || src.isEmpty()) {
+                            return;
                         }
-                        param.setResult(cleaned);
+                        List<Object> filtered = filterReports(src);
+                        if (filtered != null) {
+                            param.args[0] = filtered;
+                        }
                     } catch (Throwable t) {
-                        XposedBridge.log(TAG + " sleep sanitize error: " + t);
+                        XposedBridge.log(TAG + " sleep filter error: " + t);
                     }
                 }
             });
 
             sInstalled = true;
-            XposedBridge.log(TAG + " SleepStageFixer installed on " + REPORT_CLS
-                    + "#getSleepItems");
+            XposedBridge.log(TAG + " SleepStageFixer installed on " + BIZ_CLS
+                    + "#buildSleepSessionRecords (watch-only)");
         } catch (Throwable t) {
             XposedBridge.log(TAG + " SleepStageFixer install failed: "
                     + Log.getStackTraceString(t));
@@ -113,68 +122,164 @@ public final class SleepStageFixer {
     }
 
     /**
-     * 清洗片段列表。
+     * 过滤 SleepSegmentReport 列表。
+     *   - 剔除手机自算记录（version == null）
+     *   - 手环记录：若 items 有脏片段，替换为清洗后的 report
      *
-     * @return 清洗后的新列表；若原列表本身合法则返回 null（调用方保持原值）
+     * @return 新的列表；若无需改动返回 null（调用方保持原值）
      */
-    private static List<Object> sanitize(List<?> src) throws Throwable {
+    private static List<Object> filterReports(List<?> src) {
+        List<Object> out = new ArrayList<Object>(src.size());
+        int droppedReports = 0;
+        int droppedItems = 0;
+        boolean changed = false;
+
+        for (Object report : src) {
+            if (report == null) {
+                changed = true;
+                continue;
+            }
+            if (!isFromWatch(report)) {
+                droppedReports++;
+                changed = true;
+                continue;
+            }
+            // 手环记录：清洗片段
+            out.add(report);
+            try {
+                Object itemsObj = safeCall(report, "getSleepItems");
+                if (itemsObj instanceof List) {
+                    List<?> items = (List<?>) itemsObj;
+                    if (!items.isEmpty()) {
+                        List<Object> cleaned = sanitizeItems(items);
+                        if (cleaned != null) {
+                            // 写回清洗后的列表
+                            Method setter = findMethod(report.getClass(),
+                                    "setSleepItems", List.class);
+                            if (setter != null) {
+                                setter.setAccessible(true);
+                                setter.invoke(report, cleaned);
+                                droppedItems += (items.size() - cleaned.size());
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (!changed) {
+            // 列表成员没变（没剔除手机记录），但片段可能被清洗过
+            if (droppedItems > 0) {
+                sDroppedItems += droppedItems;
+                XposedBridge.log(TAG + " sleep items sanitized: dropped "
+                        + droppedItems + " (total " + sDroppedItems + ")");
+            }
+            if (droppedReports == 0) {
+                sKeptReports += out.size();
+                return null;
+            }
+        }
+
+        sDroppedReports += droppedReports;
+        sDroppedItems += droppedItems;
+        sKeptReports += out.size();
+        XposedBridge.log(TAG + " sleep filter: " + src.size() + " -> " + out.size()
+                + "  reports (drop phone=" + droppedReports
+                + ", junk items=" + droppedItems
+                + ", total dropReport=" + sDroppedReports
+                + ", total dropItem=" + sDroppedItems + ")");
+        return out;
+    }
+
+    /**
+     * 判断是否来自手环。
+     *   手环 → version = 4（非 null）
+     *   手机 → version = null
+     *
+     * 判断失败返回 true（保守放行），宁可多同步也不误删手环数据。
+     */
+    private static boolean isFromWatch(Object report) {
+        try {
+            Object v = safeCall(report, "getVersion");
+            if (v == null) {
+                return false;
+            }
+            if (v instanceof Number) {
+                return ((Number) v).intValue() > 0;
+            }
+            return true;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    /**
+     * 清洗片段：丢弃零长度/负长度、丢弃与前段重叠的片段。
+     * @return 清洗后的列表；若本身合法返回 null
+     */
+    private static List<Object> sanitizeItems(List<?> src) {
         List<Object> out = new ArrayList<Object>(src.size());
         long prevEnd = Long.MIN_VALUE;
-        int dropped = 0;
         boolean changed = false;
 
         for (Iterator<?> it = src.iterator(); it.hasNext(); ) {
             Object item = it.next();
             if (item == null) {
                 changed = true;
-                dropped++;
                 continue;
             }
-            long st = getLong(item, "getStartTime");
-            long en = getLong(item, "getEndTime");
+            long st = toLong(safeCall(item, "getStartTime"));
+            long en = toLong(safeCall(item, "getEndTime"));
 
-            // 1) 零长度或负长度 → 丢弃
-            if (st >= en) {
+            if (st >= en) {           // 零长度/负长度
                 changed = true;
-                dropped++;
                 continue;
             }
-            // 2) 与前一段重叠 → 丢弃
-            if (st < prevEnd) {
+            if (st < prevEnd) {       // 与前段重叠
                 changed = true;
-                dropped++;
                 continue;
             }
-
             out.add(item);
             prevEnd = en;
         }
-
-        if (!changed) {
-            return null;
-        }
-
-        sDroppedTotal += dropped;
-        XposedBridge.log(TAG + " sleep items sanitized: " + src.size()
-                + " -> " + out.size() + " (dropped " + dropped
-                + ", total " + sDroppedTotal + ")");
-        return out;
+        return changed ? out : null;
     }
 
-    private static long getLong(Object obj, String method) throws Throwable {
-        Method m = obj.getClass().getMethod(method);
-        Object v = m.invoke(obj);
-        if (v instanceof Long) {
-            return (Long) v;
+    private static Method findMethod(Class<?> cls, String name, Class<?>... types) {
+        try {
+            return cls.getMethod(name, types);
+        } catch (Throwable t) {
+            return null;
         }
+    }
+
+    private static Object safeCall(Object obj, String method) {
+        try {
+            Method m = obj.getClass().getMethod(method);
+            m.setAccessible(true);
+            return m.invoke(obj);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static long toLong(Object v) {
         if (v instanceof Number) {
             return ((Number) v).longValue();
         }
-        throw new IllegalStateException(method + " 返回类型异常: " + v);
+        return 0L;
     }
 
-    /** 已丢弃的非法片段累计数量，供诊断使用 */
-    public static int getDroppedTotal() {
-        return sDroppedTotal;
+    public static int getDroppedItems() {
+        return sDroppedItems;
+    }
+
+    public static int getDroppedReports() {
+        return sDroppedReports;
+    }
+
+    public static int getKeptReports() {
+        return sKeptReports;
     }
 }
