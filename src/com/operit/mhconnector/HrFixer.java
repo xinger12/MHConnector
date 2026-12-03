@@ -103,13 +103,11 @@ public final class HrFixer {
                                 return;
                             }
 
-                            // 找到 samples 参数
+                            // 找 samples 参数
                             Object samplesObj = null;
-                            int samplesIdx = -1;
                             for (int i = 4; i < param.args.length; i++) {
                                 if (param.args[i] instanceof java.util.List) {
                                     samplesObj = param.args[i];
-                                    samplesIdx = i;
                                     break;
                                 }
                             }
@@ -121,72 +119,60 @@ public final class HrFixer {
                                 return;
                             }
 
-                            // 检测哪些 sample 的时间落在 [start, end] 之外
-                            // HC 要求严格 (start, end) 开区间
-                            Object firstTime = null;
-                            java.util.List<Object> keep =
-                                    new java.util.ArrayList<Object>(samples.size());
-                            boolean needFix = false;
-
-                            Method isAfterStart = null;
-                            Method isBeforeEnd = null;
+                            // 扫描所有 sample，找出最小/最大时间，同时检查是否有越界
+                            Object minT = null;
+                            Object maxT = null;
+                            Method isBeforeM = null;
+                            Method isAfterM = null;
+                            boolean allInside = true;
 
                             for (Object s : samples) {
                                 if (s == null) {
-                                    needFix = true;
                                     continue;
                                 }
                                 Method getTime = s.getClass().getMethod("getTime");
                                 Object t = getTime.invoke(s);
                                 if (t == null) {
-                                    needFix = true;
                                     continue;
                                 }
-                                if (isAfterStart == null) {
-                                    isAfterStart = t.getClass()
-                                            .getMethod("isAfter", t.getClass());
-                                    isBeforeEnd = t.getClass()
-                                            .getMethod("isBefore", t.getClass());
+                                if (isBeforeM == null) {
+                                    isBeforeM = t.getClass().getMethod("isBefore", t.getClass());
+                                    isAfterM = t.getClass().getMethod("isAfter", t.getClass());
                                 }
-                                Object afterStart = isAfterStart.invoke(t, start);
-                                Object beforeEnd = isBeforeEnd.invoke(t, end);
-
-                                boolean ok = (afterStart instanceof Boolean)
-                                        && ((Boolean) afterStart)
-                                        && (beforeEnd instanceof Boolean)
-                                        && ((Boolean) beforeEnd);
-                                if (ok) {
-                                    keep.add(s);
-                                } else {
-                                    needFix = true;
+                                // 跟踪 min/max
+                                if (minT == null || ((Boolean) isBeforeM.invoke(t, minT))) {
+                                    minT = t;
                                 }
-                                if (firstTime == null) {
-                                    firstTime = t;
+                                if (maxT == null || ((Boolean) isAfterM.invoke(t, maxT))) {
+                                    maxT = t;
+                                }
+                                // 是否严格在 (start, end) 内
+                                boolean afterStart = (Boolean) isAfterM.invoke(t, start);
+                                boolean beforeEnd = (Boolean) isBeforeM.invoke(t, end);
+                                if (!afterStart || !beforeEnd) {
+                                    allInside = false;
                                 }
                             }
 
-                            if (!needFix) {
-                                return; // 全部 sample 合法，不动
+                            if (allInside || minT == null || maxT == null) {
+                                return; // 无需修正
                             }
 
-                            if (keep.isEmpty()) {
-                                // 所有 sample 都非法，这条记录无法修正，跳过它
-                                // 返回 null 或抛出会被上层 catch，这里选择清空
-                                param.args[samplesIdx] = new java.util.ArrayList<Object>(0);
-                                sDropped++;
-                                if (sDropped <= 10) {
-                                    XposedBridge.log(TAG + " hr record dropped (all samples out of ["
-                                            + start + ", " + end + "], n=" + samples.size() + ")");
-                                }
-                                return;
-                            }
+                            // 扩展区间：start = minT - 1s，end = maxT + 1s
+                            Method minusSec = minT.getClass().getMethod("minusSeconds", long.class);
+                            Method plusSec = maxT.getClass().getMethod("plusSeconds", long.class);
+                            Object newStart = minusSec.invoke(minT, 1L);
+                            Object newEnd = plusSec.invoke(maxT, 1L);
 
-                            param.args[samplesIdx] = keep;
+                            param.args[0] = newStart;
+                            param.args[2] = newEnd;
+
                             sFiltered++;
                             if (sFiltered <= 15) {
-                                XposedBridge.log(TAG + " hr samples filtered #" + sFiltered
-                                        + " : " + samples.size() + " -> " + keep.size()
-                                        + "  [" + start + ", " + end + "]");
+                                XposedBridge.log(TAG + " hr range expanded #" + sFiltered
+                                        + " : [" + start + ", " + end + "]"
+                                        + " -> [" + newStart + ", " + newEnd + "]"
+                                        + " samples=" + samples.size());
                             }
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " hr fix error: " + t);

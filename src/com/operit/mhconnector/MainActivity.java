@@ -740,22 +740,66 @@ private View buildStatusCard() {
         }
     }
 
-    /** hook 端会把同步时间回写到 Provider，读不到就用本地缓存值 */
+    /**
+     * 读上次同步时间。
+     *
+     * 优先走内存里的 SharedPreferences（同进程写入后立即可见），
+     * 其次走 Provider，最后回退到直接读 XML —— 因为 hook 端在
+     * Provider 不可用时会直接改写 XML 文件，这里的 SharedPreferences
+     * 对象可能还缓存着旧值，所以文件时间更新则以文件为准。
+     */
     private long readLastSyncFromProvider() {
+        long fromPref = mPrefs.getLong(Prefs.KEY_LAST_SYNC, 0L);
+        long fromFile = readLastSyncFromFile();
+
+        // 取更新的那个
+        long best = Math.max(fromPref, fromFile);
+        if (best > fromPref) {
+            mPrefs.edit().putLong(Prefs.KEY_LAST_SYNC, best).apply();
+        }
+        return best;
+    }
+
+    /** 直接解析 SharedPreferences XML，绕过进程内缓存 */
+    private long readLastSyncFromFile() {
+        java.io.File f = new java.io.File(getFilesDir().getParentFile(),
+                "shared_prefs/" + Prefs.PREF_NAME + ".xml");
+        if (!f.exists()) {
+            return 0L;
+        }
+        java.io.BufferedReader br = null;
         try {
-            Bundle b = getContentResolver().call(
-                    ConfigProvider.URI, ConfigProvider.METHOD_GET_CONFIG, null, null);
-            if (b != null) {
-                long ts = b.getLong(Prefs.KEY_LAST_SYNC, 0L);
-                if (ts > 0) {
-                    mPrefs.edit().putLong(Prefs.KEY_LAST_SYNC, ts).apply();
+            br = new java.io.BufferedReader(new java.io.InputStreamReader(
+                    new java.io.FileInputStream(f), "UTF-8"));
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (!line.contains("name=\"" + Prefs.KEY_LAST_SYNC + "\"")) {
+                    continue;
                 }
-                return ts;
+                int valIdx = line.indexOf("value=\"");
+                if (valIdx < 0) {
+                    continue;
+                }
+                int valEnd = line.indexOf('"', valIdx + 7);
+                if (valEnd < 0) {
+                    continue;
+                }
+                try {
+                    return Long.parseLong(line.substring(valIdx + 7, valEnd));
+                } catch (Throwable ignored) {
+                    return 0L;
+                }
             }
         } catch (Throwable ignored) {
-            // Provider 未就绪时退回本地值
+        } finally {
+            if (br != null) {
+                try {
+                    br.close();
+                } catch (Throwable ignored) {
+                }
+            }
         }
-        return mPrefs.getLong(Prefs.KEY_LAST_SYNC, 0L);
+        return 0L;
     }
 
     @Override

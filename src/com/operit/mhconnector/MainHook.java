@@ -2,6 +2,7 @@ package com.operit.mhconnector;
 
 import android.app.Application;
 import android.content.Context;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
@@ -234,7 +235,73 @@ public class MainHook implements IXposedHookLoadPackage {
             sConfig = moduleCtx.getContentResolver().call(
                     ConfigProvider.URI, ConfigProvider.METHOD_GET_CONFIG, null, null);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " refreshConfig failed: " + t);
+            // Provider 在模块 App 被 cached-app-freezer 冻结时会报
+            // Unknown authority。此时退回直接读 XML 文件，保证用户设置不丢。
+            Log.w(TAG, "refreshConfig provider failed: " + t + ", fallback to file");
+            sConfig = readConfigFromFile();
+        }
+    }
+
+    /** 兜底：直接解析模块的 SharedPreferences XML，避免 Provider 冻结导致配置丢失 */
+    private static Bundle readConfigFromFile() {
+        Bundle b = new Bundle();
+        java.io.File f = new java.io.File(
+                "/data/data/" + Prefs.MODULE_PKG + "/shared_prefs/" + Prefs.PREF_NAME + ".xml");
+        if (!f.exists()) {
+            return null;
+        }
+        java.io.BufferedReader br = null;
+        try {
+            br = new java.io.BufferedReader(new java.io.InputStreamReader(
+                    new java.io.FileInputStream(f), "UTF-8"));
+            String line;
+            while ((line = br.readLine()) != null) {
+                int nameIdx = line.indexOf("name=\"");
+                if (nameIdx < 0) {
+                    continue;
+                }
+                int nameEnd = line.indexOf('"', nameIdx + 6);
+                if (nameEnd < 0) {
+                    continue;
+                }
+                String key = line.substring(nameIdx + 6, nameEnd);
+
+                int valIdx = line.indexOf("value=\"");
+                if (valIdx < 0) {
+                    continue;
+                }
+                int valEnd = line.indexOf('"', valIdx + 7);
+                if (valEnd < 0) {
+                    continue;
+                }
+                String val = line.substring(valIdx + 7, valEnd);
+
+                if (line.contains("<long")) {
+                    try {
+                        b.putLong(key, Long.parseLong(val));
+                    } catch (Throwable ignored) {
+                    }
+                } else if (line.contains("<int")) {
+                    try {
+                        b.putInt(key, Integer.parseInt(val));
+                    } catch (Throwable ignored) {
+                    }
+                } else if (line.contains("<boolean")) {
+                    b.putBoolean(key, "true".equalsIgnoreCase(val));
+                } else if (line.contains("<string")) {
+                    b.putString(key, val);
+                }
+            }
+            br.close();
+            return b;
+        } catch (Throwable t) {
+            if (br != null) {
+                try {
+                    br.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            return null;
         }
     }
 
@@ -260,12 +327,84 @@ public class MainHook implements IXposedHookLoadPackage {
 
     /** 把本次同步时间回写给 UI */
     private static void reportLastSync(Context ctx, long ts) {
+        // 方式一：走 Provider（模块 App 存活时可用）
+        boolean ok = false;
         try {
             Context moduleCtx = ctx.createPackageContext(Prefs.MODULE_PKG,
                     Context.CONTEXT_IGNORE_SECURITY);
-            moduleCtx.getContentResolver().call(ConfigProvider.URI,
+            Bundle b = moduleCtx.getContentResolver().call(ConfigProvider.URI,
                     ConfigProvider.METHOD_SET_LAST_SYNC, String.valueOf(ts), null);
+            ok = b != null && b.getBoolean("ok", false);
         } catch (Throwable ignored) {
+        }
+        if (ok) {
+            return;
+        }
+        // 方式二（兜底）：直接改写模块的 SharedPreferences 文件。
+        // Provider 在模块 App 被 cached-app-freezer 冻结时会报
+        // Unknown authority，导致回写永远失败、界面时间卡住不动。
+        // hook 端以 App 身份运行但有 root，可以直接落文件。
+        writeLastSyncDirect(ts);
+    }
+
+    /** 直接改写 /data/data/com.operit.mhconnector/shared_prefs/mhconfig.xml */
+    private static void writeLastSyncDirect(long ts) {
+        java.io.File f = new java.io.File(
+                "/data/data/" + Prefs.MODULE_PKG + "/shared_prefs/" + Prefs.PREF_NAME + ".xml");
+        if (!f.exists()) {
+            return;
+        }
+        java.io.BufferedReader br = null;
+        try {
+            br = new java.io.BufferedReader(new java.io.InputStreamReader(
+                    new java.io.FileInputStream(f), "UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            boolean replaced = false;
+            while ((line = br.readLine()) != null) {
+                if (line.contains("name=\"" + Prefs.KEY_LAST_SYNC + "\"")) {
+                    sb.append("    <long name=\"").append(Prefs.KEY_LAST_SYNC)
+                            .append("\" value=\"").append(ts).append("\" />\n");
+                    replaced = true;
+                } else {
+                    sb.append(line).append('\n');
+                }
+            }
+            br.close();
+            br = null;
+            if (!replaced) {
+                int idx = sb.lastIndexOf("</map>");
+                if (idx > 0) {
+                    sb.insert(idx, "    <long name=\"" + Prefs.KEY_LAST_SYNC
+                            + "\" value=\"" + ts + "\" />\n");
+                }
+            }
+            // 保持属主/权限：先写临时文件再 rename，避免破坏 inode 权限
+            java.io.File tmp = new java.io.File(f.getParentFile(),
+                    Prefs.PREF_NAME + ".xml.mhc");
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp);
+            fos.write(sb.toString().getBytes("UTF-8"));
+            fos.getFD().sync();
+            fos.close();
+            // 复制原文件权限
+            try {
+                java.lang.Process p = Runtime.getRuntime().exec(new String[]{
+                        "sh", "-c",
+                        "chown $(stat -c %u:%g " + f.getAbsolutePath() + ") "
+                                + tmp.getAbsolutePath()
+                                + " ; chmod $(stat -c %a " + f.getAbsolutePath() + ") "
+                                + tmp.getAbsolutePath()
+                                + " ; mv " + tmp.getAbsolutePath() + " " + f.getAbsolutePath()});
+                p.waitFor();
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable ignored) {
+            if (br != null) {
+                try {
+                    br.close();
+                } catch (Throwable ignored2) {
+                }
+            }
         }
     }
 
